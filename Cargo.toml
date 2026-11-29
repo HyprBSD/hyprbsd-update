@@ -1,0 +1,20 @@
+[package]
+name = "hyprbsd-update"
+version = "0.2.0"
+edition = "2024"
+license = "BSD-2-Clause"
+description = "HyprBSD Update: the system's updates in a window"
+publish = false
+
+[[bin]]
+name = "hyprbsd-update"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland"] }
+hyprbsd-gui-common = { git = "https://github.com/HyprBSD/hyprbsd-gui-common", tag = "v0.1.0" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
