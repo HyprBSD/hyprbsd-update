@@ -1,5 +1,5 @@
-//! The base run.rs finds Noto's fonts under: HYPRBSD_UPDATE_LOCALBASE, /usr/local without it, as
-//! UPDATE_LOCALBASE.
+//! The base run.rs finds Noto's fonts and the hyprbsd package's files under: HYPRBSD_UPDATE_LOCALBASE,
+//! /usr/local without it, as UPDATE_LOCALBASE.
 
 fn main() {
     println!("cargo::rerun-if-env-changed=HYPRBSD_UPDATE_LOCALBASE");

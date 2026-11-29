@@ -1,6 +1,7 @@
 //! The update's process (libexec/hyprbsd/update -m, as root through pkexec)
 //! and the commands around it.
 
+use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -89,7 +90,7 @@ pub fn release() -> Option<String> {
 /// Has the bar's update icon check again (updates refresh), waited for on a
 /// thread of its own.
 pub fn refresh_bar(prefix: &Path) {
-    let started = Command::new(prefix.join("libexec/hyprbsd/updates")).arg("refresh").stdin(Stdio::null()).spawn();
+    let started = refresh_command(prefix).stdin(Stdio::null()).spawn();
     match started {
         Ok(mut child) => {
             thread::spawn(move || child.wait());
@@ -98,17 +99,21 @@ pub fn refresh_bar(prefix: &Path) {
     }
 }
 
-/// HyprBSD's prefix: HYPRBSD_PREFIX, else the one this program is in
-/// (`<prefix>/bin/hyprbsd-update`), else /usr/local.
-pub fn prefix() -> PathBuf {
-    std::env::var_os("HYPRBSD_PREFIX")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok().and_then(|exe| prefix_of(&exe)))
-        .unwrap_or_else(|| PathBuf::from("/usr/local"))
+/// `<prefix>/libexec/hyprbsd/updates refresh`.
+fn refresh_command(prefix: &Path) -> Command {
+    let mut command = Command::new(prefix.join("libexec/hyprbsd/updates"));
+    command.arg("refresh");
+    command
 }
 
-fn prefix_of(exe: &Path) -> Option<PathBuf> {
-    exe.parent()?.parent().map(Path::to_path_buf)
+/// Where the hyprbsd package's files are: HYPRBSD_PREFIX, else the build's
+/// LOCALBASE (build.rs).
+pub fn prefix() -> PathBuf {
+    prefix_from(std::env::var_os("HYPRBSD_PREFIX"))
+}
+
+fn prefix_from(given: Option<OsString>) -> PathBuf {
+    given.map_or_else(|| PathBuf::from(env!("UPDATE_LOCALBASE")), PathBuf::from)
 }
 
 #[cfg(test)]
@@ -217,8 +222,38 @@ mod tests {
         assert_eq!(FONTS, format!("{localbase}/share/fonts/noto"));
     }
 
+    fn words(command: &Command) -> Vec<String> {
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|w| w.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    const LOCALBASE: &str = match option_env!("HYPRBSD_UPDATE_LOCALBASE") {
+        Some(p) => p,
+        None => "/usr/local",
+    };
+
     #[test]
-    fn the_prefix_is_above_bin() {
-        assert_eq!(prefix_of(Path::new("/opt/h/bin/hyprbsd-update")), Some(PathBuf::from("/opt/h")));
+    fn hyprbsd_is_under_the_build_s_localbase() {
+        assert_eq!(prefix_from(None), PathBuf::from(LOCALBASE));
+    }
+
+    #[test]
+    fn hyprbsd_prefix_overrides_localbase() {
+        assert_eq!(prefix_from(Some("/src/hyprbsd".into())), PathBuf::from("/src/hyprbsd"));
+    }
+
+    #[test]
+    fn the_update_is_hyprbsd_s_under_localbase() {
+        assert_eq!(words(&update_command(&prefix_from(None)))[1], format!("{LOCALBASE}/libexec/hyprbsd/update"));
+    }
+
+    #[test]
+    fn the_bar_s_check_is_hyprbsd_s_under_localbase() {
+        assert_eq!(
+            words(&refresh_command(&prefix_from(None))),
+            [format!("{LOCALBASE}/libexec/hyprbsd/updates"), "refresh".to_owned()]
+        );
     }
 }

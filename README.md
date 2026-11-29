@@ -16,7 +16,8 @@ through HyprBSD's polkit agent.
 ## Install
 
 It comes with HyprBSD, which builds it from this repository's releases. It needs HyprBSD's
-`hyprbsd` package, whose `libexec/hyprbsd/update -m` it runs from the prefix it's installed in.
+`hyprbsd` package, whose `libexec/hyprbsd/update -m` it runs from LOCALBASE, where that package
+installs it (`HYPRBSD_PREFIX` names another place, such as a hyprbsd checkout).
 
 ## Usage
 
