@@ -56,7 +56,7 @@ check "install: under another PREFIX" \
 
 version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$top/Cargo.toml")
 mkdir "$tmp/repo"
-(cd "$top" && tar -cf - --exclude ./.git --exclude ./target .) | tar -xf - -C "$tmp/repo"
+(cd "$top" && tar -cf - --exclude ./.git --exclude ./target .) | tar -xf - --no-same-owner -C "$tmp/repo"
 git -C "$tmp/repo" init -q
 git -C "$tmp/repo" add -A
 git -C "$tmp/repo" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm test
