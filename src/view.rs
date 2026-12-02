@@ -1,19 +1,20 @@
-//! The window's words: its heading, each row's status, pkg's step, the lines
-//! after the update, and what closing the window does.
+//! The window's words: its heading, each row's status, pkg's step, the
+//! answers' buttons, the offer of the next release, the lines after the run,
+//! and what closing the window does.
 
-use crate::protocol::{Kind, PlanKind, Stage, Step, VERSION};
-use crate::session::{End, Row, Session, State, Status};
+use crate::protocol::{Kind, PlanKind, Release, Stage, Step, VERSION};
+use crate::session::{End, Mismatch, Row, Run, Session, State, Status, UNSAID};
 
 /// What closing the window does now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closing {
-    /// It closes; an update still checking stops at its question.
+    /// It closes; a run still checking stops at its question.
     Now,
-    /// The question is answered no, and it closes when the update ends.
+    /// The question is answered no, and it closes when the run ends.
     DeclineFirst,
-    /// It closes when the update ends.
+    /// It closes when the run ends.
     AfterEnd,
-    /// It stays open while the update installs.
+    /// It stays open while the run installs.
     Refused,
 }
 
@@ -28,37 +29,158 @@ pub fn closing(state: State) -> Closing {
 
 /// The heading and the line under it.
 pub fn heading(session: &Session) -> (String, String) {
-    let incompatible;
-    let (heading, under) = match &session.end {
-        Some(End::Incompatible(found)) => {
-            let sends =
-                found.map_or_else(|| "doesn't send one it can read".to_owned(), |v| format!("sends version {v}"));
-            incompatible = format!(
-                "The window reads version {VERSION} of hyprbsd update's window output, and this system's hyprbsd \
-                 {sends}. Run hyprbsd update in a terminal instead."
-            );
-            ("HyprBSD Update doesn't match this system's hyprbsd", incompatible.as_str())
+    match (session.run, &session.end) {
+        (_, None) => running(session),
+        (_, Some(End::Incompatible(found))) => incompatible(session, *found),
+        (_, Some(End::Cancelled)) => words("No password given", "Nothing was changed."),
+        (Run::Update, Some(End::Updated)) => words("Updated", ""),
+        (Run::Update, Some(End::Declined)) if session.pkg_updated => {
+            words("pkg was updated", "The rest wasn't installed.")
         }
-        Some(End::Updated) => ("Updated", ""),
-        Some(End::Declined) if session.pkg_updated => ("pkg was updated", "The rest wasn't installed."),
-        Some(End::Declined) => ("Nothing was installed", "Nothing was changed."),
-        Some(End::Current) => ("Everything is up to date", ""),
-        Some(End::Held) => ("Nothing else to update", "What's held back waits for the next update."),
-        Some(End::Failed(why)) => ("The update failed", why.as_str()),
-        Some(End::Cancelled) => ("No password given", "Nothing was changed."),
-        None => match session.state() {
-            State::Asking if session.plan.as_ref().is_some_and(|p| p.kind == PlanKind::Pkg) => {
-                ("pkg has an update of its own", "It goes first, on its own; the rest is planned after it.")
-            }
-            State::Asking => ("Updates are ready", "Nothing is installed until you choose Update now."),
-            State::Working => ("Installing updates", ""),
-            State::Stopping => ("Stopping", "Nothing more is installed."),
-            State::Checking | State::Finished => {
-                ("Checking for updates", session.log.last().map_or("", String::as_str))
-            }
-        },
-    };
+        (Run::Update, Some(End::Declined)) => words("Nothing was installed", "Nothing was changed."),
+        (Run::Update, Some(End::Current)) => words("Everything is up to date", ""),
+        (Run::Update, Some(End::Held)) => {
+            words("Nothing else to update", "What's held back waits for the next update.")
+        }
+        (Run::Upgrade(release), Some(End::Prepared)) => {
+            (format!("FreeBSD {release} starts at the next restart"), String::new())
+        }
+        (Run::Upgrade(_), Some(End::Declined)) => words("Nothing was changed", ""),
+        (_, Some(End::Failed(why))) => (format!("The {} failed", noun(session)), why.clone()),
+        // Session::exited ends a run only with its own outcomes.
+        (Run::Update, Some(End::Prepared)) | (Run::Upgrade(_), Some(End::Updated | End::Current | End::Held)) => {
+            (format!("The {} failed", noun(session)), UNSAID.to_owned())
+        }
+    }
+}
+
+/// The heading and the line under it while the run hasn't ended.
+fn running(session: &Session) -> (String, String) {
+    let plan = session.plan.as_ref().map(|p| p.kind);
+    match (session.run, session.state()) {
+        (Run::Update, State::Asking) if plan == Some(PlanKind::Pkg) => {
+            words("pkg has an update of its own", "It goes first, on its own; the rest is planned after it.")
+        }
+        (Run::Update, State::Asking) => words("Updates are ready", "Nothing is installed until you choose Update now."),
+        (Run::Update, State::Working) => ("Installing updates".to_owned(), doing(session)),
+        (Run::Update, State::Stopping) => words("Stopping", "Nothing more is installed."),
+        (Run::Update, State::Checking | State::Finished) => ("Checking for updates".to_owned(), doing(session)),
+        (Run::Upgrade(release), State::Asking) if matches!(plan, Some(PlanKind::Start(_))) => {
+            (format!("FreeBSD {release} is ready"), String::new())
+        }
+        (Run::Upgrade(release), State::Asking) => (format!("FreeBSD {release} is available"), String::new()),
+        (Run::Upgrade(release), State::Working) => (format!("Preparing FreeBSD {release}"), doing(session)),
+        (Run::Upgrade(_), State::Stopping) => words("Stopping", ""),
+        (Run::Upgrade(release), State::Checking | State::Finished) => {
+            (format!("Checking FreeBSD {release}"), doing(session))
+        }
+    }
+}
+
+fn words(heading: &str, under: &str) -> (String, String) {
     (heading.to_owned(), under.to_owned())
+}
+
+/// What the session runs: hyprbsd update or hyprbsd upgrade.
+fn noun(session: &Session) -> &'static str {
+    match session.run {
+        Run::Update => "update",
+        Run::Upgrade(_) => "upgrade",
+    }
+}
+
+/// The plan's removals.
+pub fn removes(session: &Session, names: &str) -> String {
+    format!("This {} removes {names}.", noun(session))
+}
+
+/// What the run is doing now; while it checks, its latest line without a phase.
+fn doing(session: &Session) -> String {
+    match (&session.phase, session.state()) {
+        (Some(phase), _) => phase.clone(),
+        (None, State::Checking) => session.log.last().cloned().unwrap_or_default(),
+        (None, _) => String::new(),
+    }
+}
+
+/// The heading and the line under it for a run that sent what the window
+/// can't read.
+fn incompatible(session: &Session, mismatch: Mismatch) -> (String, String) {
+    let line = match mismatch {
+        Mismatch::Version(version) => {
+            let sends =
+                version.map_or_else(|| "doesn't send one it can read".to_owned(), |v| format!("sends version {v}"));
+            let command = format!("hyprbsd {}", noun(session));
+            format!(
+                "The window reads version {VERSION} of {command}'s window output, and this system's hyprbsd \
+                 {sends}. Run {command} in a terminal instead."
+            )
+        }
+        Mismatch::Plan(plan) => {
+            let planned = match plan {
+                PlanKind::Pkg | PlanKind::Update => Run::Update,
+                PlanKind::Prepare(release) | PlanKind::Start(release) => Run::Upgrade(release),
+            };
+            let command = match session.run {
+                Run::Update => "hyprbsd update".to_owned(),
+                Run::Upgrade(release) => format!("hyprbsd upgrade {release}"),
+            };
+            format!(
+                "The window asked for {}, and this system's hyprbsd planned {}. Run {command} in a terminal \
+                 instead.",
+                run_words(session.run),
+                run_words(planned)
+            )
+        }
+    };
+    ("HyprBSD Update doesn't match this system's hyprbsd".to_owned(), line)
+}
+
+/// A run in words: an update, or the upgrade to its release.
+fn run_words(run: Run) -> String {
+    match run {
+        Run::Update => "an update".to_owned(),
+        Run::Upgrade(release) => format!("the upgrade to FreeBSD {release}"),
+    }
+}
+
+/// The button for no at a question.
+pub const NOT_NOW: &str = "Not now";
+
+/// The button for yes at the question.
+pub fn yes(session: &Session) -> String {
+    match (session.run, session.plan.as_ref().map(|p| p.kind)) {
+        (Run::Upgrade(release), Some(PlanKind::Prepare(_))) => format!("Prepare FreeBSD {release}"),
+        (Run::Upgrade(_), Some(PlanKind::Start(_))) => "Start at the next restart".to_owned(),
+        _ => "Update now".to_owned(),
+    }
+}
+
+/// The upgrade's question, shown above its buttons.
+pub fn question(session: &Session) -> Option<&str> {
+    match session.run {
+        Run::Upgrade(_) => session.question.as_deref(),
+        Run::Update => None,
+    }
+}
+
+/// The offer of the next release while the update runs, and its button.
+pub fn offer(release: &Release) -> (String, String) {
+    (format!("FreeBSD {release} is available."), format!("Move to FreeBSD {release}"))
+}
+
+/// Whether the offer is shown: while the update runs, and after it only if
+/// the move may follow.
+pub fn offer_shown(session: &Session) -> bool {
+    session.end.is_none() || session.may_move_on()
+}
+
+/// Why the window stays open.
+pub fn refused(session: &Session) -> String {
+    match &session.run {
+        Run::Update => "The update is installing; the window can close once it ends.".to_owned(),
+        Run::Upgrade(release) => format!("FreeBSD {release} is being prepared; the window can close once that ends."),
+    }
 }
 
 /// A row's status: its change until the person says yes, then how it's going.
@@ -90,7 +212,12 @@ pub fn step(step: &Step) -> String {
     format!("{doing} package {} of {}", step.n, step.total)
 }
 
-/// A line shown once the update has ended.
+/// Whether the plan is shown: an upgrade's only until it ends.
+pub fn plan_shown(session: &Session) -> bool {
+    !(matches!(session.run, Run::Upgrade(_)) && session.end.is_some())
+}
+
+/// A line shown once the run has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum After {
     Plain(String),
@@ -98,9 +225,10 @@ pub enum After {
     Warning(String),
 }
 
-/// The lines shown once the update has ended: its closing lines (what's held
-/// back and why), the boot environment to go back to, the new kernel's, the
-/// restarts it asks for, a log it couldn't write.
+/// The lines shown once the run has ended: its closing lines (what's held
+/// back and why, how the first start is judged), the boot environment to go
+/// back to, the new kernel's, the restarts it asks for, a log it couldn't
+/// write.
 pub fn after(session: &Session) -> Vec<After> {
     let mut lines: Vec<After> = session.notes.iter().map(|n| After::Plain(n.clone())).collect();
     if let Some(be) = &session.be {
@@ -111,7 +239,7 @@ pub fn after(session: &Session) -> Vec<After> {
     }
     lines.extend(session.restarts.iter().map(|r| After::Strong(r.clone())));
     if let Some(why) = &session.log_failed {
-        lines.push(After::Warning(format!("The update's log couldn't be written: {why}")));
+        lines.push(After::Warning(format!("The {}'s log couldn't be written: {why}", noun(session))));
     }
     lines
 }
@@ -120,6 +248,7 @@ pub fn after(session: &Session) -> Vec<After> {
 mod tests {
     use super::*;
     use crate::protocol::Change;
+    use crate::protocol::release;
 
     /// The session after the protocol's header and the lines.
     fn session(lines: &[&str]) -> Session {
@@ -145,6 +274,42 @@ mod tests {
                     VERSION + 1
                 )
             )
+        );
+    }
+
+    #[test]
+    fn an_upgrade_s_plan_in_an_update_names_both() {
+        assert_eq!(
+            heading(&session(&["@@plan prepare 15.2"])).1,
+            "The window asked for an update, and this system's hyprbsd planned the upgrade to FreeBSD 15.2. \
+             Run hyprbsd update in a terminal instead."
+        );
+    }
+
+    #[test]
+    fn a_plan_for_another_release_names_both() {
+        assert_eq!(
+            heading(&upgrade(&["@@plan start 15.3"])).1,
+            "The window asked for the upgrade to FreeBSD 15.2, and this system's hyprbsd planned the upgrade to \
+             FreeBSD 15.3. Run hyprbsd upgrade 15.2 in a terminal instead."
+        );
+    }
+
+    #[test]
+    fn an_update_s_plan_in_an_upgrade_names_both() {
+        assert_eq!(
+            heading(&upgrade(&["@@plan update"])).1,
+            "The window asked for the upgrade to FreeBSD 15.2, and this system's hyprbsd planned an update. \
+             Run hyprbsd upgrade 15.2 in a terminal instead."
+        );
+    }
+
+    #[test]
+    fn pkg_s_plan_in_an_upgrade_names_an_update() {
+        assert_eq!(
+            heading(&upgrade(&["@@plan pkg"])).1,
+            "The window asked for the upgrade to FreeBSD 15.2, and this system's hyprbsd planned an update. \
+             Run hyprbsd upgrade 15.2 in a terminal instead."
         );
     }
 
@@ -360,5 +525,231 @@ mod tests {
     #[test]
     fn a_failure_ends_failed() {
         assert!(matches!(ended(&["ERROR: no"], 1).end, Some(End::Failed(_))));
+    }
+
+    #[test]
+    fn the_phase_under_the_heading_while_checking() {
+        assert_eq!(
+            heading(&session(&["Downloading the updates; nothing is changed yet.", "@@phase Downloading the updates"])),
+            ("Checking for updates".to_owned(), "Downloading the updates".to_owned())
+        );
+    }
+
+    /// An upgrade session to 15.2 after the protocol's header and the lines.
+    fn upgrade(lines: &[&str]) -> Session {
+        let mut s = Session::upgrade(release("15.2"));
+        s.line(&format!("@@protocol {VERSION}"));
+        for l in lines {
+            s.line(l);
+        }
+        s
+    }
+
+    const PREPARE: [&str; 3] = [
+        "@@phase Checking the repositories for FreeBSD 15.2",
+        "@@plan prepare 15.2",
+        "@@ask Download FreeBSD 15.2 and set it up?",
+    ];
+    const START: [&str; 2] = ["@@plan start 15.2", "@@ask Start FreeBSD 15.2 at the next restart?"];
+
+    #[test]
+    fn an_upgrade_checking_says_its_release_and_phase() {
+        assert_eq!(
+            heading(&upgrade(&PREPARE[..1])),
+            words("Checking FreeBSD 15.2", "Checking the repositories for FreeBSD 15.2")
+        );
+    }
+
+    #[test]
+    fn its_first_question() {
+        let s = upgrade(&PREPARE);
+        assert_eq!(
+            (heading(&s), yes(&s), question(&s)),
+            (
+                words("FreeBSD 15.2 is available", ""),
+                "Prepare FreeBSD 15.2".to_owned(),
+                Some("Download FreeBSD 15.2 and set it up?")
+            )
+        );
+    }
+
+    #[test]
+    fn preparing_says_so_with_its_phase() {
+        let mut s = upgrade(&PREPARE);
+        s.answered(true);
+        s.line("@@phase Upgrading the packages");
+        assert_eq!(heading(&s), words("Preparing FreeBSD 15.2", "Upgrading the packages"));
+    }
+
+    fn at_the_second_question() -> Session {
+        let mut s = upgrade(&PREPARE);
+        s.answered(true);
+        for l in START {
+            s.line(l);
+        }
+        s
+    }
+
+    #[test]
+    fn its_second_question() {
+        let s = at_the_second_question();
+        assert_eq!(
+            (heading(&s), yes(&s), question(&s)),
+            (
+                words("FreeBSD 15.2 is ready", ""),
+                "Start at the next restart".to_owned(),
+                Some("Start FreeBSD 15.2 at the next restart?")
+            )
+        );
+    }
+
+    #[test]
+    fn the_update_s_question_isn_t_shown_above_its_buttons() {
+        let s = session(&["@@plan update", "@@ask Update now?"]);
+        assert_eq!((yes(&s), question(&s)), ("Update now".to_owned(), None));
+    }
+
+    /// The update ended by the lines, its result and exit status.
+    fn update_ended(lines: &[&str], result: i32) -> Session {
+        let mut s = session(lines);
+        s.line(&format!("@@result {result}"));
+        s.exited(Some(result), true);
+        s
+    }
+
+    #[test]
+    fn the_offer_is_shown_while_the_update_runs_and_after_it_if_the_move_may_follow() {
+        let running = session(&["@@plan update", "@@ask Update now?"]);
+        let well = update_ended(&["@@outcome current"], 0);
+        let restart = update_ended(&["@@restart Restart to use the new kernel.", "@@outcome updated"], 0);
+        let failed = update_ended(&["ERROR: no"], 1);
+        assert_eq!([&running, &well, &restart, &failed].map(offer_shown), [true, true, false, false]);
+    }
+
+    /// The upgrade after its second answer, the lines, its result and exit.
+    fn upgrade_ended(yes: bool, lines: &[&str], result: i32) -> Session {
+        let mut s = at_the_second_question();
+        s.answered(yes);
+        for l in lines {
+            s.line(l);
+        }
+        s.line(&format!("@@result {result}"));
+        s.exited(Some(result), true);
+        s
+    }
+
+    #[test]
+    fn prepared_says_when_it_starts_then_the_check_and_the_restart_line() {
+        let s = upgrade_ended(
+            true,
+            &[
+                "FreeBSD 15.2-RELEASE is in boot environment upgrade-15.2-x.",
+                "@@notes",
+                "The first start is checked.",
+                "@@restart Restart when you're ready.",
+                "@@outcome prepared",
+            ],
+            0,
+        );
+        assert_eq!(
+            (heading(&s), after(&s)),
+            (
+                words("FreeBSD 15.2 starts at the next restart", ""),
+                vec![
+                    After::Plain("The first start is checked.".into()),
+                    After::Strong("Restart when you're ready.".into())
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn prepared_with_a_log_that_failed_warns_and_stays_prepared() {
+        let s = upgrade_ended(true, &["@@outcome prepared", "@@log-failed no space"], 0);
+        assert_eq!(
+            (heading(&s).0, after(&s).last().cloned()),
+            (
+                "FreeBSD 15.2 starts at the next restart".to_owned(),
+                Some(After::Warning("The upgrade's log couldn't be written: no space".into()))
+            )
+        );
+    }
+
+    #[test]
+    fn an_upgrade_s_plan_is_shown_until_it_ends() {
+        let ended = [
+            upgrade_ended(true, &["@@outcome prepared"], 0),
+            upgrade_ended(false, &["@@outcome declined"], 0),
+            upgrade_ended(true, &["ERROR: no"], 1),
+        ];
+        assert_eq!(
+            (plan_shown(&at_the_second_question()), ended.iter().map(plan_shown).collect::<Vec<_>>()),
+            (true, vec![false, false, false])
+        );
+    }
+
+    #[test]
+    fn an_update_s_plan_is_shown_once_it_has_ended() {
+        let mut s = session(&["@@plan update", "@@ask Update now?"]);
+        s.answered(true);
+        s.line("@@outcome updated");
+        s.line("@@result 0");
+        s.exited(Some(0), true);
+        assert!(plan_shown(&s));
+    }
+
+    #[test]
+    fn a_no_says_nothing_was_changed() {
+        assert_eq!(heading(&upgrade_ended(false, &["@@outcome declined"], 0)), words("Nothing was changed", ""));
+    }
+
+    #[test]
+    fn a_failed_upgrade_says_why() {
+        let s = upgrade_ended(true, &["ERROR: bectl couldn't set boot environment x to start once."], 1);
+        assert_eq!(heading(&s), words("The upgrade failed", "Bectl couldn't set boot environment x to start once."));
+    }
+
+    #[test]
+    fn a_refused_upgrade_says_the_shell_s_why() {
+        let mut s = upgrade(&["ERROR: boot environment kernel-1 is set to start once at the next restart."]);
+        s.line("@@result 1");
+        s.exited(Some(1), true);
+        assert_eq!(
+            heading(&s),
+            words("The upgrade failed", "Boot environment kernel-1 is set to start once at the next restart.")
+        );
+    }
+
+    #[test]
+    fn an_upgrade_of_another_version_says_to_run_hyprbsd_upgrade() {
+        let mut s = Session::upgrade(release("15.2"));
+        s.line("@@protocol 1");
+        assert!(heading(&s).1.ends_with("Run hyprbsd upgrade in a terminal instead."));
+    }
+
+    #[test]
+    fn closing_while_preparing_is_refused_and_says_why() {
+        let mut s = upgrade(&PREPARE);
+        s.answered(true);
+        assert_eq!(
+            (closing(s.state()), refused(&s)),
+            (Closing::Refused, "FreeBSD 15.2 is being prepared; the window can close once that ends.".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_removals_name_what_removes_them() {
+        assert_eq!(
+            [removes(&session(&[]), "a b"), removes(&upgrade(&[]), "a b")],
+            ["This update removes a b.", "This upgrade removes a b."]
+        );
+    }
+
+    #[test]
+    fn the_offer_names_the_release() {
+        assert_eq!(
+            offer(&release("15.2")),
+            ("FreeBSD 15.2 is available.".to_owned(), "Move to FreeBSD 15.2".to_owned())
+        );
     }
 }

@@ -1,3 +1,9 @@
+## [0.3.0] - 2026-12-06
+
+### 🚀 Features
+
+- FreeBSD's next release in the window
+
 ## [0.2.1] - 2026-11-29
 
 ### 🚀 Features

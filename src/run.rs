@@ -1,6 +1,7 @@
-//! The update's process (libexec/hyprbsd/update -m, as root through pkexec)
-//! and the commands around it.
+//! The run's process (libexec/hyprbsd/update -m or upgrade -m, as root
+//! through pkexec) and the commands around it.
 
+use crate::protocol::Release;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::thread;
 /// Noto Sans, from noto-sans, under the build's LOCALBASE (build.rs).
 pub const FONTS: &str = concat!(env!("UPDATE_LOCALBASE"), "/share/fonts/noto");
 
-/// What the update's process says.
+/// What the run's process says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// A line of its output, standard output and standard error together.
@@ -21,21 +22,21 @@ pub enum Message {
     Exited(Option<i32>),
 }
 
-/// The running update: where its answers go, and what it says.
+/// The run in progress: where its answers go, and what it says.
 pub struct Worker {
     answers: Option<ChildStdin>,
     pub messages: Receiver<Message>,
 }
 
 impl Worker {
-    /// Answers the update's question.
+    /// Answers the run's question.
     pub fn answer(&mut self, yes: bool) -> io::Result<()> {
-        let answers = self.answers.as_mut().ok_or_else(|| io::Error::other("the update takes no more answers"))?;
+        let answers = self.answers.as_mut().ok_or_else(|| io::Error::other("the run takes no more answers"))?;
         answers.write_all(if yes { b"y\n" } else { b"n\n" })?;
         answers.flush()
     }
 
-    /// Ends the update's standard input: a question it asks then is answered
+    /// Ends the run's standard input: a question it asks then is answered
     /// no.
     pub fn close(&mut self) {
         self.answers = None;
@@ -50,7 +51,7 @@ pub fn start(mut command: Command, wake: impl Fn() + Send + 'static) -> io::Resu
     command.stdin(Stdio::piped()).stdout(writer.try_clone()?).stderr(writer);
     let mut child = command.spawn()?;
     // Drops our copies of the pipe's write end, so reading ends when the
-    // update and all it started have closed theirs.
+    // run and all it started have closed theirs.
     drop(command);
     let answers = child.stdin.take();
     let (tx, rx) = mpsc::channel();
@@ -75,6 +76,13 @@ pub fn start(mut command: Command, wake: impl Fn() + Send + 'static) -> io::Resu
 pub fn update_command(prefix: &Path) -> Command {
     let mut command = Command::new("pkexec");
     command.arg(prefix.join("libexec/hyprbsd/update")).arg("-m");
+    command
+}
+
+/// `pkexec <prefix>/libexec/hyprbsd/upgrade -m <release>`.
+pub fn upgrade_command(prefix: &Path, release: &Release) -> Command {
+    let mut command = Command::new("pkexec");
+    command.arg(prefix.join("libexec/hyprbsd/upgrade")).arg("-m").arg(release.to_string());
     command
 }
 
@@ -247,6 +255,22 @@ mod tests {
     #[test]
     fn the_update_is_hyprbsd_s_under_localbase() {
         assert_eq!(words(&update_command(&prefix_from(None)))[1], format!("{LOCALBASE}/libexec/hyprbsd/update"));
+    }
+
+    #[test]
+    fn runs_the_upgrade_to_the_release_through_pkexec() {
+        assert_eq!(
+            words(&upgrade_command(Path::new("/p"), &crate::protocol::release("15.2"))),
+            ["pkexec", "/p/libexec/hyprbsd/upgrade", "-m", "15.2"]
+        );
+    }
+
+    #[test]
+    fn the_upgrade_is_hyprbsd_s_under_localbase() {
+        assert_eq!(
+            words(&upgrade_command(&prefix_from(None), &crate::protocol::release("15.2")))[1],
+            format!("{LOCALBASE}/libexec/hyprbsd/upgrade")
+        );
     }
 
     #[test]

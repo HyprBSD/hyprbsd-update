@@ -10,36 +10,45 @@ update would install, upgrade and remove, asks before anything is installed, and
 progress and how the update ended: the boot environment to go back to, the new kernel's, and any
 restart the update asks for. While packages are being installed the window can't be closed.
 
-It runs as you. The update itself runs as root through pkexec, so it asks for your password
-through HyprBSD's polkit agent.
+It also moves the system to FreeBSD's next release with `hyprbsd upgrade`: it shows the upgrade's
+two questions with what each says, its progress, and the restart that starts the new release.
+
+It runs as you. The update and the upgrade run as root through pkexec, so it asks for your
+password through HyprBSD's polkit agent.
 
 ## Install
 
 It comes with HyprBSD, which builds it from this repository's releases. It needs HyprBSD's
-`hyprbsd` package, whose `libexec/hyprbsd/update -m` it runs from LOCALBASE, where that package
-installs it (`HYPRBSD_PREFIX` names another place, such as a hyprbsd checkout).
+`hyprbsd` package, whose `libexec/hyprbsd/update -m` and `upgrade -m` it runs from LOCALBASE,
+where that package installs them (`HYPRBSD_PREFIX` names another place, such as a hyprbsd
+checkout).
 
 ## Usage
 
 - **From the bar:** the update icon.
 - **From the HyprBSD menu:** Update.
-- **`hyprbsd-update`** opens the window; **`hyprbsd-update --protocol`** prints the version of
-  the update's events it reads.
+- **`hyprbsd-update`** opens the window and runs the update.
+- **`hyprbsd-update --next <release>`** runs the update, then offers the move to that release
+  (major.minor) once the update has ended well and asks for no restart.
+- **`hyprbsd-update --upgrade <release>`** runs the upgrade to that release.
+- **`hyprbsd-update --protocol`** prints the version of the events it reads.
 
-## The update's events
+## The events
 
-`hyprbsd update -m` prints its output with events among it: lines starting `@@` that the window
-reads, every other line being the update's own words. The events are versioned. The first must be
-`@@protocol 1`; with another version, or another event before it, the window shows that it doesn't
-match this system's hyprbsd, offers no answer, and ends the update's input, so a question the
-update asks is answered no.
+`hyprbsd update -m` and `hyprbsd upgrade -m` print their output with events among it: lines
+starting `@@` that the window reads, every other line being the run's own words. The events are
+versioned. The first must be `@@protocol 2`; with another version, or another event before it, the
+window shows that it doesn't match this system's hyprbsd, offers no answer, and ends the run's
+input, so a question it asks is answered no.
 
-Version 1's events:
+Version 2's events:
 
 | Event | Meaning |
 |---|---|
-| `@@protocol 1` | The version of the events that follow |
+| `@@protocol 2` | The version of the events that follow |
+| `@@phase text` | What the run is doing now |
 | `@@plan pkg`, `@@plan update` | A plan starts: pkg's own update, or the update |
+| `@@plan prepare release`, `@@plan start release` | The upgrade's questions: whether to prepare the release, then whether to start it at the next restart |
 | `@@change<TAB>kind<TAB>name<TAB>old<TAB>new<TAB>repository` | A package the plan changes; kind is install, upgrade, downgrade, reinstall or remove; `-` for no version |
 | `@@kernel<TAB>install\|remove<TAB>name<TAB>version` | A kernel package moved in a new boot environment |
 | `@@removes names` | The packages the update removes |
@@ -51,9 +60,9 @@ Version 1's events:
 | `@@step fetch\|install\|remove n total name` | One of pkg's numbered steps |
 | `@@kernel-be name` | The boot environment that holds the new kernel |
 | `@@restart text` | A restart the update asks for |
-| `@@outcome updated\|declined\|current\|held` | How a run that ended well ended |
-| `@@result status` | The update's exit status |
-| `@@log-failed why` | Why the update's log couldn't be written |
+| `@@outcome updated\|declined\|current\|held\|prepared` | How a run that ended well ended |
+| `@@result status` | The run's exit status |
+| `@@log-failed why` | Why the run's log couldn't be written |
 
 ## Building
 

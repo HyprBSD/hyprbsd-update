@@ -47,7 +47,7 @@ check:
 	env HYPRBSD_UPDATE_LOCALBASE=${LOCALBASE} ${CARGO} test --locked --manifest-path ${MANIFEST}
 	env HYPRBSD_UPDATE_LOCALBASE=${OTHER_LOCALBASE} ${CARGO} test --locked --manifest-path ${MANIFEST} \
 		--bin hyprbsd-update --target-dir ${OTHER_TARGET} localbase | \
-		grep '^test result: ok. 5 passed'
+		grep '^test result: ok. 6 passed'
 	${CARGO} clippy --all-targets --locked --manifest-path ${MANIFEST} -- -D warnings
 	${.CURDIR}/tests/install-test.sh
 

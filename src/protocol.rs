@@ -1,33 +1,67 @@
-//! The lines `hyprbsd update -m` prints, as events: those starting `@@` of
-//! the forms the update script and its helpers write (update-events.sh,
-//! update-steps.sh, common.sh's update_event and ask, common-pkg.sh's
-//! pkg_progress and say_removals), and every other line as text.
+//! The lines `hyprbsd update -m` and `hyprbsd upgrade -m` print, as events:
+//! those starting `@@` of the forms the scripts and their helpers write
+//! (update-events.sh, update-steps.sh, common.sh's update_event, log_phase
+//! and ask, common-pkg.sh's pkg_progress and say_removals), and every other
+//! line as text.
 
-/// The version of these events the window reads; the update's first event
-/// says its own (`@@protocol 1`).
-pub const VERSION: u32 = 1;
+use std::fmt;
 
-/// One line of the update's output.
+/// The version of these events the window reads; the run's first event says
+/// its own (`@@protocol 2`).
+pub const VERSION: u32 = 2;
+
+/// A FreeBSD release as major.minor, such as 15.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Release {
+    major: u32,
+    minor: u32,
+}
+
+impl Release {
+    /// The release, if the text is major.minor in digits.
+    pub fn parse(text: &str) -> Option<Release> {
+        let (major, minor) = text.split_once('.')?;
+        let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten();
+        Some(Release { major: number(major)?, minor: number(minor)? })
+    }
+}
+
+impl fmt::Display for Release {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// The release the text names, for the tests.
+#[cfg(test)]
+pub fn release(text: &str) -> Release {
+    Release::parse(text).expect("a release")
+}
+
+/// One line of the run's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The version of the events that follow; none when the header's isn't a number.
     Protocol(Option<u32>),
-    /// A plan starts: pkg's own update, or the update.
+    /// What the run is doing now.
+    Phase(String),
+    /// A plan starts: pkg's own update, the update, or one of the upgrade's
+    /// two questions.
     Plan(PlanKind),
     /// A package the plan changes.
     Change(Change),
     /// A kernel package the update installs or removes in a new boot
     /// environment.
     Kernel(KernelChange),
-    /// The packages the update removes.
+    /// The packages the run removes.
     Removes(String),
-    /// A question, answered with a line on the update's standard input.
+    /// A question, answered with a line on the run's standard input.
     Ask(String),
     /// The boot environment that holds the system as it was before.
     Be(String),
     /// pkg's own update is installed.
     PkgUpdated,
-    /// The update's closing lines start; they end at its outcome.
+    /// The run's closing lines start; they end at its outcome.
     Notes,
     /// A pkg run starts: its steps count from 1 again.
     Run,
@@ -35,11 +69,11 @@ pub enum Event {
     Step(Step),
     /// The boot environment that holds the new kernel.
     KernelBe(String),
-    /// A restart the update asks for.
+    /// A restart the run asks for.
     Restart(String),
     /// How a run that ended well ended.
     Outcome(Outcome),
-    /// The update's exit status.
+    /// The run's exit status.
     Result(i32),
     /// Why its log couldn't be written.
     LogFailed(String),
@@ -51,6 +85,10 @@ pub enum Event {
 pub enum PlanKind {
     Pkg,
     Update,
+    /// Whether to download the release and prepare it.
+    Prepare(Release),
+    /// Whether to start the prepared release at the next restart.
+    Start(Release),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +148,8 @@ pub enum Outcome {
     Current,
     /// Nothing to update but what's held back or kept.
     Held,
+    /// The new release is set to start at the next restart.
+    Prepared,
 }
 
 /// The event a line stands for; text when it isn't one of the forms.
@@ -129,9 +169,12 @@ fn event(line: &str) -> Option<Event> {
     let said = || Some(text.to_owned()).filter(|t| !t.trim().is_empty());
     Some(match word {
         "protocol" => Event::Protocol(text.parse().ok()),
-        "plan" => Event::Plan(match text {
-            "pkg" => PlanKind::Pkg,
-            "update" => PlanKind::Update,
+        "phase" => Event::Phase(said()?),
+        "plan" => Event::Plan(match text.split_once(' ') {
+            None if text == "pkg" => PlanKind::Pkg,
+            None if text == "update" => PlanKind::Update,
+            Some(("prepare", release)) => PlanKind::Prepare(Release::parse(release)?),
+            Some(("start", release)) => PlanKind::Start(Release::parse(release)?),
             _ => return None,
         }),
         "removes" => Event::Removes(said()?),
@@ -148,6 +191,7 @@ fn event(line: &str) -> Option<Event> {
             "declined" => Outcome::Declined,
             "current" => Outcome::Current,
             "held" => Outcome::Held,
+            "prepared" => Outcome::Prepared,
             _ => return None,
         }),
         "result" => Event::Result(text.parse().ok()?),
@@ -214,7 +258,7 @@ mod tests {
 
     #[test]
     fn reads_the_protocol_s_version() {
-        assert_eq!(parse("@@protocol 1"), Event::Protocol(Some(1)));
+        assert_eq!(parse("@@protocol 2"), Event::Protocol(Some(2)));
     }
 
     #[test]
@@ -235,6 +279,57 @@ mod tests {
     #[test]
     fn reads_a_plan_for_the_update() {
         assert_eq!(parse("@@plan update"), Event::Plan(PlanKind::Update));
+    }
+
+    #[test]
+    fn reads_the_upgrade_s_first_question() {
+        assert_eq!(parse("@@plan prepare 15.2"), Event::Plan(PlanKind::Prepare(release("15.2"))));
+    }
+
+    #[test]
+    fn reads_the_upgrade_s_second_question() {
+        assert_eq!(parse("@@plan start 15.2"), Event::Plan(PlanKind::Start(release("15.2"))));
+    }
+
+    #[test]
+    fn an_upgrade_s_plan_without_a_release_is_text() {
+        assert_eq!(parse("@@plan prepare"), text("@@plan prepare"));
+    }
+
+    #[test]
+    fn an_upgrade_s_plan_for_a_release_that_isn_t_major_minor_is_text() {
+        let lines = ["@@plan start 15", "@@plan start 15.2.1", "@@plan prepare 15.2-RELEASE", "@@plan prepare .2"];
+        assert_eq!(lines.map(parse), lines.map(text));
+    }
+
+    #[test]
+    fn a_plan_of_another_kind_is_text() {
+        assert_eq!(parse("@@plan pkg 15.2"), text("@@plan pkg 15.2"));
+    }
+
+    #[test]
+    fn a_release_is_major_minor_in_digits() {
+        let found = ["15.2", "15.10", "15", "15.", ".2", "15.2a", "+15.2", "15.+2", "15.2 ", "15.99999999999"]
+            .map(|t| Release::parse(t).is_some());
+        assert_eq!(found, [true, true, false, false, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_release_says_itself() {
+        assert_eq!(release("15.2").to_string(), "15.2");
+    }
+
+    #[test]
+    fn reads_a_phase() {
+        assert_eq!(
+            parse("@@phase Checking the package repositories"),
+            Event::Phase("Checking the package repositories".into())
+        );
+    }
+
+    #[test]
+    fn a_phase_without_its_text_is_text() {
+        assert_eq!(parse("@@phase "), text("@@phase "));
     }
 
     #[test]
@@ -389,15 +484,18 @@ mod tests {
 
     #[test]
     fn reads_each_outcome() {
-        let outcomes: Vec<Event> =
-            ["updated", "declined", "current", "held"].iter().map(|o| parse(&format!("@@outcome {o}"))).collect();
+        let outcomes: Vec<Event> = ["updated", "declined", "current", "held", "prepared"]
+            .iter()
+            .map(|o| parse(&format!("@@outcome {o}")))
+            .collect();
         assert_eq!(
             outcomes,
             [
                 Event::Outcome(Outcome::Updated),
                 Event::Outcome(Outcome::Declined),
                 Event::Outcome(Outcome::Current),
-                Event::Outcome(Outcome::Held)
+                Event::Outcome(Outcome::Held),
+                Event::Outcome(Outcome::Prepared)
             ]
         );
     }

@@ -1,19 +1,31 @@
-//! What the window shows, from the update's lines, the person's answers and
-//! how the update exited.
+//! What the window shows, from the run's lines (hyprbsd update's or
+//! upgrade's), the person's answers and how the run exited.
 
-use crate::protocol::{Change, Event, KernelChange, Kind, Outcome, PlanKind, Stage, Step, VERSION, parse};
+use crate::protocol::{Change, Event, KernelChange, Kind, Outcome, PlanKind, Release, Stage, Step, VERSION, parse};
 use hyprbsd_gui_common::polkit::{self, Refusal};
 
-/// A plan the update asked about.
+/// Why a run that ended well without one of its outcomes failed.
+pub const UNSAID: &str = "It ended without saying how; the log has what it did.";
+
+/// What a session runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Run {
+    #[default]
+    Update,
+    /// hyprbsd upgrade to the release.
+    Upgrade(Release),
+}
+
+/// A plan the run asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub kind: PlanKind,
     pub rows: Vec<Row>,
     /// The kernel move, made in a new boot environment.
     pub kernel: Vec<KernelChange>,
-    /// The update's own lines about the plan.
+    /// The run's own lines about the plan.
     pub notes: Vec<String>,
-    /// The packages it removes, as the update named them.
+    /// The packages it removes, as the run named them.
     pub removes: Option<String>,
 }
 
@@ -34,7 +46,7 @@ pub enum Status {
     Stopped,
 }
 
-/// How the window's run of the update ended.
+/// How the window's run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
     Updated,
@@ -44,14 +56,25 @@ pub enum End {
     Current,
     /// Nothing to update but what's held back or kept.
     Held,
+    /// The new release is set to start at the next restart.
+    Prepared,
     /// It failed, and why.
     Failed(String),
     /// The password box was closed.
     Cancelled,
-    /// The update's events are of another version than the window reads: the
-    /// one its header gave, or none when its header gave no number, an event
-    /// came before a header, or it ended well without one.
-    Incompatible(Option<u32>),
+    /// The run sent what the window can't read.
+    Incompatible(Mismatch),
+}
+
+/// What a run sent that the window can't read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mismatch {
+    /// Events of another version than the window reads: the one its header
+    /// gave, or none when its header gave no number, an event came before a
+    /// header, or it ended well without one.
+    Version(Option<u32>),
+    /// A plan that isn't the run's.
+    Plan(PlanKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,13 +82,14 @@ pub enum State {
     Checking,
     Asking,
     Working,
-    /// Answered no; waiting for the update to end.
+    /// Answered no; waiting for the run to end.
     Stopping,
     Finished,
 }
 
 #[derive(Debug, Default)]
 pub struct Session {
+    pub run: Run,
     pub plan: Option<Plan>,
     pub question: Option<String>,
     pub pkg_updated: bool,
@@ -73,17 +97,19 @@ pub struct Session {
     pub be: Option<String>,
     pub kernel_be: Option<String>,
     pub restarts: Vec<String>,
+    /// What the run is doing now, until its next plan.
+    pub phase: Option<String>,
     /// pkg's step now, in its current run.
     pub step: Option<Step>,
     pub log_failed: Option<String>,
-    /// The update's lines that aren't events.
+    /// The run's lines that aren't events.
     pub log: Vec<String>,
-    /// The update's closing lines, from `@@notes` to its outcome.
+    /// The run's closing lines, from `@@notes` to its outcome.
     pub notes: Vec<String>,
     pub end: Option<End>,
     outcome: Option<Outcome>,
     result: Option<i32>,
-    /// The update's header gave the version the window reads.
+    /// The run's header gave the version the window reads.
     compatible: bool,
     working: bool,
     stopping: bool,
@@ -91,7 +117,7 @@ pub struct Session {
     collecting: Collecting,
 }
 
-/// Where the update's plain lines go besides the log.
+/// Where the run's plain lines go besides the log.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Collecting {
     #[default]
@@ -103,6 +129,11 @@ enum Collecting {
 }
 
 impl Session {
+    /// A session for hyprbsd upgrade to the release.
+    pub fn upgrade(release: Release) -> Session {
+        Session { run: Run::Upgrade(release), ..Session::default() }
+    }
+
     pub fn state(&self) -> State {
         if self.end.is_some() {
             State::Finished
@@ -117,24 +148,31 @@ impl Session {
         }
     }
 
-    /// Takes in a line of the update's output. Until the header gives the
+    /// Takes in a line of the run's output. Until the header gives the
     /// version the window reads, only plain lines are taken; another version,
-    /// or any other event, ends the session incompatible.
+    /// any other event, or a plan that isn't the run's ends the session
+    /// incompatible, and it takes only plain lines from then on.
     pub fn line(&mut self, line: &str) {
         let event = parse(line);
-        if !self.compatible {
+        if !self.compatible || self.incompatible() {
             match event {
                 Event::Text(text) => self.log.push(text),
                 Event::Protocol(Some(VERSION)) if !self.incompatible() => self.compatible = true,
-                Event::Protocol(found) => self.incompatible_with(found),
-                _ => self.incompatible_with(None),
+                Event::Protocol(found) => self.incompatible_with(Mismatch::Version(found)),
+                _ => self.incompatible_with(Mismatch::Version(None)),
             }
             return;
         }
         match event {
             Event::Protocol(_) => {}
+            Event::Phase(text) => {
+                self.phase = Some(text);
+                self.step = None;
+            }
+            Event::Plan(kind) if !self.runs(kind) => self.incompatible_with(Mismatch::Plan(kind)),
             Event::Plan(kind) => {
                 self.plan = Some(Plan { kind, rows: Vec::new(), kernel: Vec::new(), notes: Vec::new(), removes: None });
+                self.phase = None;
                 self.step = None;
                 self.collecting = Collecting::Plan;
             }
@@ -198,9 +236,39 @@ impl Session {
         }
     }
 
-    /// Whether the update is installing what the person said yes to, or has.
+    /// Whether the run is installing what the person said yes to, or has.
     pub fn answered_yes(&self) -> bool {
         self.working
+    }
+
+    /// Whether the move to the next release may follow: an update that
+    /// ended well (updated, declined, up to date, or nothing but what's held
+    /// back) and asks for no restart.
+    pub fn may_move_on(&self) -> bool {
+        matches!(self.run, Run::Update)
+            && matches!(self.end, Some(End::Updated | End::Declined | End::Current | End::Held))
+            && self.restarts.is_empty()
+    }
+
+    /// Whether the plan is one the session's run asks about: pkg's or the
+    /// update's for an update, the upgrade's two to its release for an
+    /// upgrade.
+    fn runs(&self, plan: PlanKind) -> bool {
+        match (self.run, plan) {
+            (Run::Update, PlanKind::Pkg | PlanKind::Update) => true,
+            (Run::Upgrade(release), PlanKind::Prepare(to) | PlanKind::Start(to)) => to == release,
+            _ => false,
+        }
+    }
+
+    /// Whether the outcome is one the session's run ends with: updated,
+    /// declined, up to date or held for an update, declined or prepared for
+    /// an upgrade.
+    fn ends_with(&self, outcome: Outcome) -> bool {
+        match self.run {
+            Run::Update => outcome != Outcome::Prepared,
+            Run::Upgrade(_) => matches!(outcome, Outcome::Declined | Outcome::Prepared),
+        }
     }
 
     /// The person's answer to the question.
@@ -210,19 +278,19 @@ impl Session {
         self.stopping = !yes;
     }
 
-    /// Whether the update's events are another version than the window reads,
-    /// so its input is to be closed.
+    /// Whether the run sent what the window can't read, so its input is to be
+    /// closed.
     pub fn incompatible(&self) -> bool {
         matches!(self.end, Some(End::Incompatible(_)))
     }
 
     /// The session ends incompatible, unless it has ended already.
-    fn incompatible_with(&mut self, found: Option<u32>) {
+    fn incompatible_with(&mut self, mismatch: Mismatch) {
         self.question = None;
-        self.end.get_or_insert(End::Incompatible(found));
+        self.end.get_or_insert(End::Incompatible(mismatch));
     }
 
-    /// The update ended with the status (none for a signal); `wheel`, whether
+    /// The run ended with the status (none for a signal); `wheel`, whether
     /// the person is in wheel, says what a refusal of pkexec's means. An
     /// incompatible session keeps its end.
     pub fn exited(&mut self, status: Option<i32>, wheel: bool) {
@@ -231,12 +299,13 @@ impl Session {
             return;
         }
         let end = match (self.result, status) {
-            (Some(0), _) => match self.outcome {
+            (Some(0), _) => match self.outcome.filter(|o| self.ends_with(*o)) {
                 Some(Outcome::Updated) => End::Updated,
                 Some(Outcome::Declined) => End::Declined,
                 Some(Outcome::Current) => End::Current,
                 Some(Outcome::Held) => End::Held,
-                None => End::Failed("It ended without saying how; the log has what it did.".into()),
+                Some(Outcome::Prepared) => End::Prepared,
+                None => End::Failed(UNSAID.into()),
             },
             (Some(code), _) => End::Failed(self.why(code)),
             (None, Some(polkit::DISMISSED)) if !self.compatible => End::Cancelled,
@@ -246,7 +315,7 @@ impl Session {
                 Some(Refusal::NotAllowed) => End::Failed(polkit::NOT_ALLOWED.into()),
                 None => End::Failed(self.why(polkit::REFUSED)),
             },
-            (None, Some(0)) if !self.compatible => End::Incompatible(None),
+            (None, Some(0)) if !self.compatible => End::Incompatible(Mismatch::Version(None)),
             (None, Some(code)) => End::Failed(self.why(code)),
             (None, None) => End::Failed(summary(&self.log).unwrap_or_else(|| "It was stopped.".into())),
         };
@@ -256,7 +325,7 @@ impl Session {
         self.end = Some(end);
     }
 
-    /// The update couldn't be started, and why.
+    /// The run couldn't be started, and why.
     pub fn failed(&mut self, why: String) {
         self.end = Some(End::Failed(why));
     }
@@ -269,7 +338,7 @@ impl Session {
         Some(done as f32 / step.total as f32)
     }
 
-    /// Why the update failed with the exit status.
+    /// Why the run failed with the exit status.
     fn why(&self, code: i32) -> String {
         summary(&self.log).unwrap_or_else(|| format!("It stopped (exit status {code})."))
     }
@@ -320,7 +389,7 @@ impl Session {
     }
 }
 
-/// Why the update failed: its last `ERROR:` line, capitalised, else its last
+/// Why the run failed: its last `ERROR:` line, capitalised, else its last
 /// line.
 fn summary(log: &[String]) -> Option<String> {
     let mut lines = log.iter().rev().map(|l| l.trim()).filter(|l| !l.is_empty());
@@ -336,6 +405,7 @@ fn summary(log: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::release;
 
     /// The session after the lines, without the protocol's header.
     fn raw(lines: &[&str]) -> Session {
@@ -710,7 +780,7 @@ mod tests {
         assert_eq!(s.log_failed.as_deref(), Some("tee: no space"));
     }
 
-    /// An exit without the update's header or result line.
+    /// An exit without the run's header or result line.
     fn refused(lines: &[&str], status: i32, wheel: bool) -> Option<End> {
         let mut s = raw(lines);
         s.exited(Some(status), wheel);
@@ -749,12 +819,12 @@ mod tests {
 
     #[test]
     fn a_clean_exit_without_a_header_is_incompatible() {
-        assert_eq!(refused(&[], 0, true), Some(End::Incompatible(None)));
+        assert_eq!(refused(&[], 0, true), Some(End::Incompatible(Mismatch::Version(None))));
     }
 
     #[test]
     fn a_clean_exit_with_only_text_and_no_header_is_incompatible() {
-        assert_eq!(refused(&["Everything is up to date."], 0, true), Some(End::Incompatible(None)));
+        assert_eq!(refused(&["Everything is up to date."], 0, true), Some(End::Incompatible(Mismatch::Version(None))));
     }
 
     #[test]
@@ -798,26 +868,26 @@ mod tests {
     #[test]
     fn takes_no_plan_or_question_before_the_header() {
         let s = raw(&["@@plan pkg", "@@change\tupgrade\tpkg\t1\t2\t-", "@@ask Update pkg now?"]);
-        assert_eq!(seen(&s), (None, false, Some(&End::Incompatible(None))));
+        assert_eq!(seen(&s), (None, false, Some(&End::Incompatible(Mismatch::Version(None)))));
     }
 
     #[test]
     fn another_version_of_the_protocol_is_incompatible() {
         let other = header(VERSION + 1);
         let s = raw(&[other.as_str(), "@@plan update", "@@ask Update now?"]);
-        assert_eq!(seen(&s), (None, false, Some(&End::Incompatible(Some(VERSION + 1)))));
+        assert_eq!(seen(&s), (None, false, Some(&End::Incompatible(Mismatch::Version(Some(VERSION + 1))))));
     }
 
     #[test]
     fn a_malformed_header_is_incompatible_at_once() {
-        assert_eq!(raw(&["@@protocol one"]).end, Some(End::Incompatible(None)));
+        assert_eq!(raw(&["@@protocol one"]).end, Some(End::Incompatible(Mismatch::Version(None))));
     }
 
     #[test]
     fn the_right_header_after_an_incompatible_end_changes_nothing() {
         let right = header(VERSION);
         let s = raw(&["@@plan update", right.as_str(), "@@plan update", "@@ask Update now?"]);
-        assert_eq!(seen(&s), (None, false, Some(&End::Incompatible(None))));
+        assert_eq!(seen(&s), (None, false, Some(&End::Incompatible(Mismatch::Version(None)))));
     }
 
     #[test]
@@ -825,7 +895,7 @@ mod tests {
         let other = header(VERSION + 1);
         let mut s = raw(&[other.as_str(), "@@plan pkg", "@@ask Update pkg now?", "@@outcome declined", "@@result 0"]);
         s.exited(Some(0), true);
-        assert_eq!(s.end, Some(End::Incompatible(Some(VERSION + 1))));
+        assert_eq!(s.end, Some(End::Incompatible(Mismatch::Version(Some(VERSION + 1)))));
     }
 
     #[test]
@@ -858,6 +928,238 @@ mod tests {
         let mut s = session(&["ERROR: it was stopped"]);
         s.exited(Some(polkit::DISMISSED), true);
         assert_eq!(s.end, Some(End::Failed("It was stopped".into())));
+    }
+
+    #[test]
+    fn keeps_the_phase() {
+        assert_eq!(session(&["@@phase Downloading the updates"]).phase.as_deref(), Some("Downloading the updates"));
+    }
+
+    #[test]
+    fn a_phase_clears_the_step() {
+        let s = session(&["@@step install 1 2 foo", "@@phase Upgrading the packages"]);
+        assert_eq!((s.fraction(), s.step), (None, None));
+    }
+
+    #[test]
+    fn a_plan_ends_the_phase() {
+        assert_eq!(session(&["@@phase Checking the update's plan", "@@plan update"]).phase, None);
+    }
+
+    /// An upgrade session to 15.2 after the protocol's header and the lines.
+    fn upgrade(lines: &[&str]) -> Session {
+        let mut s = Session::upgrade(release("15.2"));
+        for l in [header(VERSION).as_str()].iter().chain(lines) {
+            s.line(l);
+        }
+        s
+    }
+
+    const PREPARE: [&str; 5] = [
+        "@@phase Checking the repositories for FreeBSD 15.2",
+        "@@plan prepare 15.2",
+        "FreeBSD's packages are now built for FreeBSD 15.2.",
+        "FreeBSD 15.2 is set up beside the system you're running, which stays as it is.",
+        "@@ask Download FreeBSD 15.2 and set it up?",
+    ];
+    const START: [&str; 4] = [
+        "@@plan start 15.2",
+        "It has HyprBSD's kernel, for this machine's Intel Wi-Fi.",
+        "@@removes old",
+        "@@ask Start FreeBSD 15.2 at the next restart?",
+    ];
+
+    #[test]
+    fn an_upgrade_session_runs_the_upgrade_to_its_release() {
+        assert_eq!(Session::upgrade(release("15.2")).run, Run::Upgrade(release("15.2")));
+    }
+
+    #[test]
+    fn the_upgrade_s_first_question_with_its_notes() {
+        let s = upgrade(&PREPARE);
+        let plan = s.plan.expect("a plan");
+        assert_eq!(
+            (s.question.as_deref(), plan.kind, plan.notes),
+            (
+                Some("Download FreeBSD 15.2 and set it up?"),
+                PlanKind::Prepare(release("15.2")),
+                PREPARE[2..4].iter().map(|n| n.to_string()).collect::<Vec<_>>()
+            )
+        );
+    }
+
+    #[test]
+    fn the_upgrade_s_second_question_replaces_the_first_with_the_summary() {
+        let mut s = upgrade(&PREPARE);
+        s.answered(true);
+        for l in ["@@phase Upgrading pkg", "@@run", "@@step install 1 3 pkg"].iter().chain(&START) {
+            s.line(l);
+        }
+        let plan = s.plan.clone().expect("a plan");
+        assert_eq!(
+            (s.state(), plan.kind, plan.notes, plan.removes.as_deref()),
+            (State::Asking, PlanKind::Start(release("15.2")), vec![START[1].to_owned()], Some("old"))
+        );
+    }
+
+    #[test]
+    fn preparing_is_working() {
+        let mut s = upgrade(&PREPARE);
+        s.answered(true);
+        s.line("@@phase Upgrading the packages");
+        assert_eq!(s.state(), State::Working);
+    }
+
+    #[test]
+    fn a_plan_for_another_release_is_incompatible() {
+        let s = upgrade(&["@@plan prepare 15.3", "@@ask Download FreeBSD 15.3 and set it up?"]);
+        assert_eq!(
+            (s.end, s.plan.is_some(), s.question),
+            (Some(End::Incompatible(Mismatch::Plan(PlanKind::Prepare(release("15.3"))))), false, None)
+        );
+    }
+
+    #[test]
+    fn an_update_s_plan_in_an_upgrade_is_incompatible() {
+        assert_eq!(upgrade(&["@@plan update"]).end, Some(End::Incompatible(Mismatch::Plan(PlanKind::Update))));
+    }
+
+    #[test]
+    fn an_upgrade_s_plan_in_an_update_is_incompatible() {
+        assert_eq!(
+            session(&["@@plan prepare 15.2"]).end,
+            Some(End::Incompatible(Mismatch::Plan(PlanKind::Prepare(release("15.2")))))
+        );
+    }
+
+    #[test]
+    fn another_run_s_plan_outlasts_the_run_s_end() {
+        let mut s = upgrade(&["@@plan update", "@@outcome declined", "@@result 0"]);
+        s.exited(Some(0), true);
+        assert_eq!(s.end, Some(End::Incompatible(Mismatch::Plan(PlanKind::Update))));
+    }
+
+    #[test]
+    fn an_upgrade_that_ends_with_an_update_s_outcome_didn_t_say_how() {
+        let s = prepared(&["@@outcome updated"], 0);
+        assert_eq!(s.end, Some(End::Failed("It ended without saying how; the log has what it did.".into())));
+    }
+
+    #[test]
+    fn an_update_that_ends_prepared_didn_t_say_how() {
+        let s = update_ended(&["@@outcome prepared"], Some(0), Some(0));
+        assert_eq!(s.end, Some(End::Failed("It ended without saying how; the log has what it did.".into())));
+    }
+
+    /// An upgrade that answered yes twice, then the lines, its result and exit.
+    fn prepared(lines: &[&str], result: i32) -> Session {
+        let mut s = upgrade(&PREPARE);
+        s.answered(true);
+        for l in START {
+            s.line(l);
+        }
+        s.answered(true);
+        for l in lines {
+            s.line(l);
+        }
+        s.line(&format!("@@result {result}"));
+        s.exited(Some(result), true);
+        s
+    }
+
+    const ARMED: [&str; 4] =
+        ["@@notes", "The first start is checked.", "@@restart Restart when you're ready.", "@@outcome prepared"];
+
+    #[test]
+    fn ends_prepared_with_the_notes_and_the_restart() {
+        let s = prepared(&ARMED, 0);
+        assert_eq!(
+            (s.end, s.notes, s.restarts),
+            (
+                Some(End::Prepared),
+                vec!["The first start is checked.".to_owned()],
+                vec!["Restart when you're ready.".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_log_failure_after_arming_stays_prepared() {
+        let s = prepared(&[&ARMED[..], &["@@log-failed tee: no space"]].concat(), 0);
+        assert_eq!((s.end, s.log_failed.as_deref()), (Some(End::Prepared), Some("tee: no space")));
+    }
+
+    #[test]
+    fn an_arming_failure_isn_t_prepared() {
+        let s = prepared(&["ERROR: bectl couldn't set boot environment x to start once, so it's removed."], 1);
+        assert_eq!(
+            s.end,
+            Some(End::Failed("Bectl couldn't set boot environment x to start once, so it's removed.".into()))
+        );
+    }
+
+    /// The update session ended by the lines, the result and the exit status.
+    fn update_ended(lines: &[&str], result: Option<i32>, status: Option<i32>) -> Session {
+        let mut s = session(lines);
+        if let Some(r) = result {
+            s.line(&format!("@@result {r}"));
+        }
+        s.exited(status, true);
+        s
+    }
+
+    #[test]
+    fn the_move_may_follow_an_update_that_ended_well() {
+        let ends = ["updated", "declined", "current", "held"]
+            .map(|o| update_ended(&[format!("@@outcome {o}").as_str()], Some(0), Some(0)).may_move_on());
+        assert_eq!(ends, [true; 4]);
+    }
+
+    #[test]
+    fn but_not_one_that_failed_was_cancelled_or_didn_t_match() {
+        let failed = update_ended(&["ERROR: no"], Some(1), Some(1));
+        let unsaid = update_ended(&[], Some(0), Some(0));
+        let mut cancelled = Session::default();
+        cancelled.exited(Some(polkit::DISMISSED), true);
+        let mut other = raw(&[header(VERSION + 1).as_str()]);
+        other.exited(Some(0), true);
+        assert_eq!(
+            [&failed, &unsaid, &cancelled, &other].map(Session::may_move_on),
+            [false; 4],
+            "{:?}",
+            [failed.end, unsaid.end, cancelled.end, other.end]
+        );
+    }
+
+    #[test]
+    fn nor_one_still_running() {
+        assert!(!asked().may_move_on());
+    }
+
+    #[test]
+    fn nor_one_that_asks_for_a_restart() {
+        let kernel = update_ended(
+            &["@@kernel-be kernel-1", "@@restart Restart to start the new kernel.", "@@outcome updated"],
+            Some(0),
+            Some(0),
+        );
+        let health = update_ended(&["@@restart Restart to finish the update.", "@@outcome current"], Some(0), Some(0));
+        assert_eq!([&kernel, &health].map(Session::may_move_on), [false; 2]);
+    }
+
+    #[test]
+    fn nor_an_upgrade() {
+        assert!(!prepared(&ARMED, 0).may_move_on());
+    }
+
+    #[test]
+    fn an_upgrade_session_takes_no_plan_before_its_header() {
+        let mut s = Session::upgrade(release("15.2"));
+        s.line("@@plan prepare 15.2");
+        assert_eq!(
+            (s.end, s.plan.is_some(), s.be, s.phase, s.question),
+            (Some(End::Incompatible(Mismatch::Version(None))), false, None, None, None)
+        );
     }
 
     #[test]

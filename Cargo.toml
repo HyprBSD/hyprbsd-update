@@ -1,6 +1,6 @@
 [package]
 name = "hyprbsd-update"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "BSD-2-Clause"
 description = "HyprBSD Update: the system's updates in a window"
